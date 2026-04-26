@@ -38,6 +38,7 @@ VIX_TICKER = "^INDIAVIX"
 # ================== ANALYTICS ENGINE ==================
 
 def calculate_curl(prices, benchmark):
+    """Calculates Momentum Velocity (2nd Derivative of RS)"""
     rs = prices.div(benchmark + 1e-9, axis=0) * 100
     rs_smooth = rs.ewm(span=3, adjust=False).mean()
     ratio = 100 + ((rs_smooth - rs_smooth.rolling(10).mean()) / (rs_smooth.rolling(10).std() + 1e-9))
@@ -45,16 +46,26 @@ def calculate_curl(prices, benchmark):
     return mom.diff()
 
 def get_engine_data():
-    raw = yf.download(TICKERS + [BENCHMARK, VIX_TICKER], period="2y", interval="1d", progress=False)['Close'].ffill()
-    vix = float(raw[VIX_TICKER].iloc[-1])
-    m_data, w_data, d_data = raw.resample('ME').last(), raw.resample('W-FRI').last(), raw.dropna()
+    # Fetch Data
+    raw_all = yf.download(TICKERS + [BENCHMARK, VIX_TICKER], period="2y", interval="1d", progress=False)
+    raw_close = raw_all['Close'].ffill()
+    raw_vol = raw_all['Volume'].ffill()
     
+    vix = float(raw_close[VIX_TICKER].iloc[-1])
+    
+    # Resampling
+    m_data = raw_close.resample('ME').last()
+    w_data = raw_close.resample('W-FRI').last()
+    d_data = raw_close.dropna()
+
+    # Curls
     m_curls = calculate_curl(m_data[TICKERS], m_data[BENCHMARK])
     w_curls = calculate_curl(w_data[TICKERS], w_data[BENCHMARK])
     d_curls = calculate_curl(d_data[TICKERS], d_data[BENCHMARK])
 
     results = []
     for t in TICKERS:
+        # Momentum Values
         mc, wc, dc = m_curls[t].iloc[-1], w_curls[t].iloc[-1], d_curls[t].iloc[-1]
         mc_p, wc_p, dc_p = m_curls[t].iloc[-2], w_curls[t].iloc[-2], d_curls[t].iloc[-2]
         
@@ -62,6 +73,17 @@ def get_engine_data():
         w_trend = "↑" if wc > wc_p else "↓"
         d_trend = "↑" if dc > dc_p else "↓"
 
+        # --- BUYING VOLUME LOGIC ---
+        # Net Volume: positive on 'Up' days, negative on 'Down' days
+        price_change = raw_close[t].diff()
+        net_vol = raw_vol[t].where(price_change > 0, -raw_vol[t])
+        buy_bias_5d = net_vol.rolling(window=5).sum().iloc[-1]
+        vol_ratio = round(raw_vol[t].iloc[-1] / (raw_vol[t].rolling(20).mean().iloc[-1] + 1e-9), 2)
+        
+        # Identification of "Institutional Accumulation" (Price up on high relative volume)
+        is_buying_dominant = bool(buy_bias_5d > 0)
+
+        # Price vs EMA 20 (Safe Zone)
         price, ema20 = d_data[t].iloc[-1], d_data[t].ewm(span=20).mean().iloc[-1]
         safe_l, safe_u = round(ema20, 2), round(ema20 * 1.03, 2)
         
@@ -69,103 +91,89 @@ def get_engine_data():
         
         # --- LOGIC HIERARCHY ---
         if vix > 22:
-            logic, rec, color = "VIX RISK: High volatility. Protection mode.", "Wait/Caution", "warning"
-        elif is_conv and safe_l <= price <= safe_u and dc > dc_p:
-            logic, rec, color = "OPTIMAL: Triple Conv + Rising Trend + Safe Entry.", "Strong Buy", "success"
+            logic, rec, color = "VIX ALERT: Market risk high. Exit to Cash.", "Wait/Caution", "warning"
+        elif is_conv and safe_l <= price <= safe_u and is_buying_dominant:
+            logic, rec, color = f"STRONG BUY: Triple Conv + Safe Entry + Buying Vol ({vol_ratio}x).", "Strong Buy", "success"
+        elif is_conv and safe_l <= price <= safe_u and not is_buying_dominant:
+            logic, rec, color = f"ACCUMULATE: Momentum is up, but net selling volume detected. Buy small.", "Accumulate", "info"
         elif is_conv and price > safe_u:
-            logic, rec, color = "OVEREXTENDED: Price far from EMA.", "Hold/Profit", "secondary"
-        elif is_conv:
-            logic, rec, color = "MOMENTUM ACTIVE: Consolidation phase.", "Accumulate", "info"
+            logic, rec, color = "OVEREXTENDED: Price too high above EMA 20. Wait for pullback.", "Hold/Profit", "secondary"
         elif mc > 0 and wc > 0 and dc < 0:
-            logic, rec, color = "DANGER: Momentum decaying.", "Avoid/Exit", "danger"
+            logic, rec, color = "DECAY ALERT: Short-term trend failing. Tighten SL or Exit.", "Avoid/Exit", "danger"
         else:
-            logic, rec, color = "NO TREND: Negative momentum.", "Avoid/Exit", "danger"
+            logic, rec, color = "NO TREND: Sector is underperforming benchmark.", "Avoid/Exit", "danger"
 
         results.append({
-            "ticker": t, 
-            "name": ETF_DATA[t], 
+            "ticker": t, "name": ETF_DATA[t], 
             "mc": round(float(mc), 2), "mt": m_trend,
             "wc": round(float(wc), 2), "wt": w_trend,
             "dc": round(float(dc), 2), "dt": d_trend,
-            "zone": f"{safe_l}-{safe_u}", 
-            "logic": logic, 
-            "rec": rec, 
-            "color": color, 
-            "is_conv": is_conv
+            "vol": vol_ratio, "buy_bias": "Positive" if is_buying_dominant else "Negative",
+            "zone": f"{safe_l}-{safe_u}", "logic": logic, "rec": rec, "color": color
         })
+    
     return sorted(results, key=lambda x: x['mc'], reverse=True), round(vix, 2)
 
-# ================== API: BEST BUY FILTER ONLY ==================
+# ================== ROUTES ==================
 
 @app.route('/api/signals')
 def api_signals():
     try:
         data, vix = get_engine_data()
-        # FILTER: Only include "Strong Buy" signals
-        best_buys = [row for row in data if row['rec'] == "Strong Buy"]
-        
+        # Exporting Best Buys and Decay signals for Automation
+        relevant = [row for row in data if row['rec'] in ["Strong Buy", "Avoid/Exit"]]
         return jsonify({
             "vix": vix,
-            "best_buy_count": len(best_buys),
-            "signals": best_buys,
+            "count": len(relevant),
+            "signals": relevant,
             "timestamp": pd.Timestamp.now().strftime('%Y-%m-%d %H:%M')
         })
     except Exception as e:
-        return jsonify({"status": "Error", "message": str(e)}), 500
-
-# ================== WEB UI (RETAINS ALL DATA) ==================
+        return jsonify({"error": str(e)}), 500
 
 @app.route('/')
 def index():
     data, vix = get_engine_data()
     html = """
     <!DOCTYPE html>
-    <html lang="en">
+    <html>
     <head>
-        <meta charset="UTF-8">
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
         <style>
-            body { background: #0d1117; color: #c9d1d9; font-family: 'Segoe UI', sans-serif; }
-            .container { max-width: 1400px; padding-top: 30px; }
-            .table-container { background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
-            .table { color: #c9d1d9; border-color: #30363d; }
-            th { background: #21262d !important; color: #8b949e !important; text-transform: uppercase; font-size: 0.75rem; }
-            .ticker-tag { background: #30363d; color: #58a6ff; padding: 2px 8px; border-radius: 4px; font-family: monospace; font-weight: bold; }
-            .trend-icon { font-size: 0.8rem; margin-left: 4px; opacity: 0.8; }
+            body { background: #0d1117; color: #c9d1d9; font-size: 0.9rem; }
+            .card { background: #161b22; border: 1px solid #30363d; }
+            .table { color: #c9d1d9; }
+            th { color: #8b949e; text-transform: uppercase; font-size: 0.7rem; }
+            .ticker { color: #58a6ff; font-family: monospace; font-weight: bold; }
+            .positive { color: #3fb950; } .negative { color: #f85149; }
         </style>
-        <title>Alpha Engine</title>
+        <title>Alpha Engine | Volume-Based</title>
     </head>
-    <body class="container">
-        <div class="mb-4 d-flex justify-content-between align-items-center">
-            <div>
-                <h2 class="text-white fw-bold mb-0">ALPHA ENGINE | HYBRID</h2>
-                <p class="text-muted small">Apple Shortcut API (Best Buys Only): <code>/api/signals</code></p>
-            </div>
-            <span class="badge {{ 'bg-danger' if vix > 22 else 'bg-success' }} p-2 fs-6">VIX: {{ vix }}</span>
+    <body class="container py-4">
+        <div class="d-flex justify-content-between mb-4">
+            <h3 class="fw-bold">ALPHA ENGINE <small class="text-muted">v3.0 (Buying Volume Logic)</small></h3>
+            <span class="badge {{ 'bg-danger' if vix > 22 else 'bg-success' }} p-2">VIX: {{ vix }}</span>
         </div>
-
-        <div class="table-container">
-            <table class="table table-hover align-middle text-center">
+        <div class="card p-3">
+            <table class="table table-hover">
                 <thead>
                     <tr>
-                        <th class="text-start ps-4">ETF</th>
-                        <th>M-CURL</th><th>W-CURL</th><th>D-CURL</th>
-                        <th>SAFE ZONE</th><th class="text-start">LOGIC & EARLY WARNING</th><th>ADVICE</th>
+                        <th>ETF</th><th>M-CURL</th><th>W-CURL</th><th>D-CURL</th>
+                        <th>Vol (20D)</th><th>Buy Bias</th><th>Safe Zone</th><th>Advice</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for row in data %}
-                    <tr style="{{ 'background: rgba(56, 139, 253, 0.04);' if row.rec == 'Strong Buy' else '' }}">
-                        <td class="text-start ps-4">
-                            <span class="ticker-tag">{{ row.ticker }}</span><br>
-                            <small class="text-muted">{{ row.name }}</small>
-                        </td>
-                        <td class="{{ 'text-success' if row.mc > 0 else 'text-danger' }}">{{ row.mc }} {{ row.mt }}</td>
-                        <td class="{{ 'text-success' if row.wc > 0 else 'text-danger' }}">{{ row.wc }} {{ row.wt }}</td>
-                        <td class="{{ 'text-success' if row.dc > 0 else 'text-danger' }}">{{ row.dc }} {{ row.dt }}</td>
-                        <td style="color: #f2cc60;">{{ row.zone }}</td>
-                        <td class="text-start small text-muted">{{ row.logic }}</td>
-                        <td class="pe-4"><span class="badge bg-{{ row.color }} w-100 p-2">{{ row.rec }}</span></td>
+                    <tr>
+                        <td><span class="ticker">{{ row.ticker }}</span><br><small>{{ row.name }}</small></td>
+                        <td class="{{ 'positive' if row.mc > 0 else 'negative' }}">{{ row.mc }} {{ row.mt }}</td>
+                        <td class="{{ 'positive' if row.wc > 0 else 'negative' }}">{{ row.wc }} {{ row.wt }}</td>
+                        <td class="{{ 'positive' if row.dc > 0 else 'negative' }}">{{ row.dc }} {{ row.dt }}</td>
+                        <td>{{ row.vol }}x</td>
+                        <td class="{{ 'positive' if row.buy_bias == 'Positive' else 'negative' }}">{{ row.buy_bias }}</td>
+                        <td class="text-warning">{{ row.zone }}</td>
+                        <td><span class="badge bg-{{ row.color }} w-100">{{ row.rec }}</span><br>
+                            <small class="text-muted" style="font-size: 0.7rem;">{{ row.logic }}</small></td>
                     </tr>
                     {% endfor %}
                 </tbody>
@@ -177,5 +185,4 @@ def index():
     return render_template_string(html, data=data, vix=vix)
 
 if __name__ == '__main__':
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=int(os.environ.get("PORT", 8080)))
