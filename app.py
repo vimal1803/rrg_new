@@ -2,7 +2,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import os
-from flask import Flask, render_template_string
+from flask import Flask, render_template_string, jsonify
 import warnings
 
 warnings.filterwarnings('ignore')
@@ -46,7 +46,7 @@ def calculate_curl(prices, benchmark):
 
 def get_engine_data():
     raw = yf.download(TICKERS + [BENCHMARK, VIX_TICKER], period="2y", interval="1d", progress=False)['Close'].ffill()
-    vix = raw[VIX_TICKER].iloc[-1]
+    vix = float(raw[VIX_TICKER].iloc[-1])
     m_data, w_data, d_data = raw.resample('ME').last(), raw.resample('W-FRI').last(), raw.dropna()
     
     m_curls = calculate_curl(m_data[TICKERS], m_data[BENCHMARK])
@@ -56,30 +56,64 @@ def get_engine_data():
     results = []
     for t in TICKERS:
         mc, wc, dc = m_curls[t].iloc[-1], w_curls[t].iloc[-1], d_curls[t].iloc[-1]
+        mc_p, wc_p, dc_p = m_curls[t].iloc[-2], w_curls[t].iloc[-2], d_curls[t].iloc[-2]
+        
+        m_trend = "↑" if mc > mc_p else "↓"
+        w_trend = "↑" if wc > wc_p else "↓"
+        d_trend = "↑" if dc > dc_p else "↓"
+
         price, ema20 = d_data[t].iloc[-1], d_data[t].ewm(span=20).mean().iloc[-1]
-        
         safe_l, safe_u = round(ema20, 2), round(ema20 * 1.03, 2)
-        is_conv = (mc > 0 and wc > 0 and dc > 0)
         
-        # --- ENHANCED EARLY WARNING LOGIC ---
-        if vix > 21 and is_conv:
-            logic, rec, color = "EARLY WARNING: Bull Trap Risk (High VIX)", "Wait/Caution", "warning"
-        elif price > safe_u:
-            logic, rec, color = "Overextended: High Pullback Risk", "Hold/Profit", "secondary"
-        elif is_conv and safe_l <= price <= safe_u:
-            logic, rec, color = "Optimal: Convergence + Safe Entry", "Strong Buy", "success"
+        is_conv = bool(mc > 0 and wc > 0 and dc > 0)
+        
+        # --- LOGIC HIERARCHY ---
+        if vix > 22:
+            logic, rec, color = "VIX RISK: High volatility. Protection mode.", "Wait/Caution", "warning"
+        elif is_conv and safe_l <= price <= safe_u and dc > dc_p:
+            logic, rec, color = "OPTIMAL: Triple Conv + Rising Trend + Safe Entry.", "Strong Buy", "success"
+        elif is_conv and price > safe_u:
+            logic, rec, color = "OVEREXTENDED: Price far from EMA.", "Hold/Profit", "secondary"
         elif is_conv:
-            logic, rec, color = "Momentum Active: Awaiting Pullback", "Accumulate", "info"
+            logic, rec, color = "MOMENTUM ACTIVE: Consolidation phase.", "Accumulate", "info"
+        elif mc > 0 and wc > 0 and dc < 0:
+            logic, rec, color = "DANGER: Momentum decaying.", "Avoid/Exit", "danger"
         else:
-            logic, rec, color = "No Trend: Negative Momentum", "Avoid/Exit", "danger"
+            logic, rec, color = "NO TREND: Negative momentum.", "Avoid/Exit", "danger"
 
         results.append({
-            "ticker": t, "name": ETF_DATA[t], "mc": round(mc, 2), "wc": round(wc, 2), "dc": round(dc, 2),
-            "zone": f"{safe_l}-{safe_u}", "logic": logic, "rec": rec, "color": color, "is_conv": is_conv
+            "ticker": t, 
+            "name": ETF_DATA[t], 
+            "mc": round(float(mc), 2), "mt": m_trend,
+            "wc": round(float(wc), 2), "wt": w_trend,
+            "dc": round(float(dc), 2), "dt": d_trend,
+            "zone": f"{safe_l}-{safe_u}", 
+            "logic": logic, 
+            "rec": rec, 
+            "color": color, 
+            "is_conv": is_conv
         })
     return sorted(results, key=lambda x: x['mc'], reverse=True), round(vix, 2)
 
-# ================== UI ==================
+# ================== API: BEST BUY FILTER ONLY ==================
+
+@app.route('/api/signals')
+def api_signals():
+    try:
+        data, vix = get_engine_data()
+        # FILTER: Only include "Strong Buy" signals
+        best_buys = [row for row in data if row['rec'] == "Strong Buy"]
+        
+        return jsonify({
+            "vix": vix,
+            "best_buy_count": len(best_buys),
+            "signals": best_buys,
+            "timestamp": pd.Timestamp.now().strftime('%Y-%m-%d %H:%M')
+        })
+    except Exception as e:
+        return jsonify({"status": "Error", "message": str(e)}), 500
+
+# ================== WEB UI (RETAINS ALL DATA) ==================
 
 @app.route('/')
 def index():
@@ -88,84 +122,55 @@ def index():
     <!DOCTYPE html>
     <html lang="en">
     <head>
+        <meta charset="UTF-8">
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
         <style>
             body { background: #0d1117; color: #c9d1d9; font-family: 'Segoe UI', sans-serif; }
-            .container { max-width: 1500px; padding-top: 30px; }
+            .container { max-width: 1400px; padding-top: 30px; }
             .table-container { background: #161b22; border: 1px solid #30363d; border-radius: 8px; overflow: hidden; }
-            .table { color: #c9d1d9; margin-bottom: 0; border-color: #30363d; }
-            th { background: #21262d !important; color: #8b949e !important; text-transform: uppercase; font-size: 0.7rem; }
+            .table { color: #c9d1d9; border-color: #30363d; }
+            th { background: #21262d !important; color: #8b949e !important; text-transform: uppercase; font-size: 0.75rem; }
             .ticker-tag { background: #30363d; color: #58a6ff; padding: 2px 8px; border-radius: 4px; font-family: monospace; font-weight: bold; }
-            .filter-box { background: #0d1117; color: white; border: 1px solid #30363d; border-radius: 4px; padding: 5px; font-size: 0.85rem; }
+            .trend-icon { font-size: 0.8rem; margin-left: 4px; opacity: 0.8; }
         </style>
+        <title>Alpha Engine</title>
     </head>
     <body class="container">
         <div class="mb-4 d-flex justify-content-between align-items-center">
             <div>
-                <h2 class="text-white fw-bold mb-0">RRG STRATEGY | ALPHA ENGINE</h2>
-                <p class="text-muted small">VIX-Aware Momentum & Safe Entry Analytics</p>
+                <h2 class="text-white fw-bold mb-0">ALPHA ENGINE | HYBRID</h2>
+                <p class="text-muted small">Apple Shortcut API (Best Buys Only): <code>/api/signals</code></p>
             </div>
-            <div class="d-flex align-items-center gap-3">
-                <div class="text-end me-3">
-                    <span class="badge {{ 'bg-danger' if vix > 20 else 'bg-success' }} p-2">INDIA VIX: {{ vix }}</span>
-                </div>
-                <select id="adviceFilter" class="filter-box" onchange="filterTable()">
-                    <option value="all">🔍 All Advice</option>
-                    <option value="Strong Buy">✅ Strong Buy</option>
-                    <option value="Wait/Caution">⚠️ Wait/Caution</option>
-                    <option value="Accumulate">🔹 Accumulate</option>
-                    <option value="Hold/Profit">🟡 Overextended</option>
-                    <option value="Avoid/Exit">❌ Avoid/Exit</option>
-                </select>
-            </div>
+            <span class="badge {{ 'bg-danger' if vix > 22 else 'bg-success' }} p-2 fs-6">VIX: {{ vix }}</span>
         </div>
 
         <div class="table-container">
-            <table class="table table-hover align-middle text-center" id="rrgTable">
+            <table class="table table-hover align-middle text-center">
                 <thead>
                     <tr>
-                        <th class="text-start ps-3">ETF & SYMBOL</th>
+                        <th class="text-start ps-4">ETF</th>
                         <th>M-CURL</th><th>W-CURL</th><th>D-CURL</th>
                         <th>SAFE ZONE</th><th class="text-start">LOGIC & EARLY WARNING</th><th>ADVICE</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for row in data %}
-                    <tr style="{{ 'background: rgba(56, 139, 253, 0.05);' if row.is_conv else '' }}">
-                        <td class="text-start ps-3">
+                    <tr style="{{ 'background: rgba(56, 139, 253, 0.04);' if row.rec == 'Strong Buy' else '' }}">
+                        <td class="text-start ps-4">
                             <span class="ticker-tag">{{ row.ticker }}</span><br>
                             <small class="text-muted">{{ row.name }}</small>
                         </td>
-                        <td class="{{ 'text-success' if row.mc > 0 else 'text-danger' }} fw-bold">{{ row.mc }}</td>
-                        <td class="{{ 'text-success' if row.wc > 0 else 'text-danger' }} fw-bold">{{ row.wc }}</td>
-                        <td class="{{ 'text-success' if row.dc > 0 else 'text-danger' }} fw-bold">{{ row.dc }}</td>
-                        <td style="color: #f2cc60; font-family: monospace;">{{ row.zone }}</td>
+                        <td class="{{ 'text-success' if row.mc > 0 else 'text-danger' }}">{{ row.mc }} {{ row.mt }}</td>
+                        <td class="{{ 'text-success' if row.wc > 0 else 'text-danger' }}">{{ row.wc }} {{ row.wt }}</td>
+                        <td class="{{ 'text-success' if row.dc > 0 else 'text-danger' }}">{{ row.dc }} {{ row.dt }}</td>
+                        <td style="color: #f2cc60;">{{ row.zone }}</td>
                         <td class="text-start small text-muted">{{ row.logic }}</td>
-                        <td class="pe-3"><span class="badge bg-{{ row.color }} w-100 p-2 advice-text">{{ row.rec }}</span></td>
+                        <td class="pe-4"><span class="badge bg-{{ row.color }} w-100 p-2">{{ row.rec }}</span></td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
         </div>
-
-        <script>
-            function filterTable() {
-                const filter = document.getElementById('adviceFilter').value.toUpperCase();
-                const rows = document.getElementById('rrgTable').getElementsByTagName('tr');
-                
-                for (let i = 1; i < rows.length; i++) {
-                    const adviceCell = rows[i].querySelector('.advice-text');
-                    if (adviceCell) {
-                        const text = adviceCell.textContent || adviceCell.innerText;
-                        if (filter === "ALL" || text.toUpperCase().indexOf(filter) > -1) {
-                            rows[i].style.display = "";
-                        } else {
-                            rows[i].style.display = "none";
-                        }
-                    }
-                }
-            }
-        </script>
     </body>
     </html>
     """
